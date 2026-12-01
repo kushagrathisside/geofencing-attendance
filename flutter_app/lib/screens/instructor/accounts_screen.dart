@@ -263,7 +263,7 @@ class _CreateAccountDialogState extends State<_CreateAccountDialog> {
           const SizedBox(height: 10),
           _field('Username', _userCtrl, hint: 'e.g. prof.sharma'),
           const SizedBox(height: 10),
-          _field('Password (min 6 chars)', _passCtrl, obscure: true),
+          _field('Password (min 8 chars)', _passCtrl, obscure: true),
           const SizedBox(height: 14),
           const Text('Role',
               style: TextStyle(fontSize: 12, color: Colors.white54)),
@@ -361,7 +361,7 @@ class _ResetPasswordDialogState extends State<_ResetPasswordDialog> {
         obscureText: true,
         style: const TextStyle(color: Colors.white),
         decoration: InputDecoration(
-          labelText: 'New Password (min 6 chars)',
+          labelText: 'New Password (min 8 chars)',
           filled: true,
           fillColor: const Color(0xFF0a0a0f),
           border: OutlineInputBorder(
