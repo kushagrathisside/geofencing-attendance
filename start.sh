@@ -32,6 +32,9 @@ fuser -k 8080/tcp 2>/dev/null && sleep 1 && log "Killed existing process on 8080
 
 source "$FLASK_DIR/venv/bin/activate"
 
+# Local dev launcher: allow insecure dev defaults unless overridden.
+export FLASK_ENV="${FLASK_ENV:-development}"
+
 # ---- Start Flutter in background ----
 
 (

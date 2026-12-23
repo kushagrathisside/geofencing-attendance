@@ -7,9 +7,19 @@ Role-based access: 'admin' can manage accounts, 'ta' cannot.
 Auto-detects WiFi LAN IP (prefers wlo*/wlan*/wlp* interfaces).
 Student HTML form served at /attend/<id>.
 
-First run creates a default admin account:
-  username: admin
-  password: admin123   ← CHANGE THIS after first login
+Environment modes (FLASK_ENV):
+  production  (default) — refuses to start without a strong JWT_SECRET,
+                          CORS restricted to CORS_ORIGINS, no predictable
+                          default admin password.
+  development           — insecure dev defaults allowed (dev JWT secret,
+                          CORS "*", admin/admin123 bootstrap account).
+
+First run (empty instructors table) creates a bootstrap admin account that
+must change its password on first login:
+  development: username DEFAULT_ADMIN_USER (admin), password admin123
+  production : password from DEFAULT_ADMIN_PASS if set, otherwise a random
+               one-time password written to ADMIN_BOOTSTRAP_FILE
+               (default: <DATABASE>.admin-password, mode 0600).
 
 Run:
   pip install -r requirements.txt
@@ -20,7 +30,9 @@ import csv
 import io
 import os
 import re
+import secrets
 import socket
+import sys
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -30,25 +42,113 @@ import bcrypt
 import jwt
 from flask import Flask, g, jsonify, request, make_response
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from geopy.distance import geodesic
 from markupsafe import escape
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+APP_ENV        = os.environ.get("FLASK_ENV", "production").strip().lower()
+IS_DEVELOPMENT = APP_ENV == "development"
+
+DATABASE         = os.environ.get("DATABASE",         "attendance.db")
+JWT_SECRET       = os.environ.get("JWT_SECRET",       "")
+JWT_EXPIRY_HOURS = int(os.environ.get("JWT_EXPIRY_HOURS", "2"))
+JWT_ISSUER       = os.environ.get("JWT_ISSUER",       "geofencing-attendance")
+JWT_AUDIENCE     = os.environ.get("JWT_AUDIENCE",     "geofencing-attendance-api")
+DEFAULT_ADMIN_USER = os.environ.get("DEFAULT_ADMIN_USER", "admin").strip().lower()
+DEFAULT_ADMIN_PASS = os.environ.get("DEFAULT_ADMIN_PASS", "")
+ADMIN_BOOTSTRAP_FILE = os.environ.get("ADMIN_BOOTSTRAP_FILE", f"{DATABASE}.admin-password")
+ENFORCE_LAN      = os.environ.get("ENFORCE_LAN",      "0") == "1"
+CORS_ORIGINS     = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+
+# Rate limiting (Flask-Limiter syntax, e.g. "10 per minute;100 per hour")
+SUBMIT_RATE_LIMIT  = os.environ.get("SUBMIT_RATE_LIMIT",  "10 per minute;100 per hour")
+LOGIN_RATE_LIMIT   = os.environ.get("LOGIN_RATE_LIMIT",   "10 per minute")
+RATELIMIT_STORAGE  = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+
+DEV_JWT_SECRET      = "dev-secret"
+DEV_ADMIN_PASS      = "admin123"
+INSECURE_SECRETS    = {"", DEV_JWT_SECRET, "your-super-secret-key", "changeme", "secret"}
+MIN_SECRET_LENGTH   = 32
+MIN_PASSWORD_LENGTH = 8
+
+
+def _fail_fast(msg: str):
+    print(f"FATAL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+if JWT_SECRET in INSECURE_SECRETS or len(JWT_SECRET) < MIN_SECRET_LENGTH:
+    if IS_DEVELOPMENT:
+        JWT_SECRET = JWT_SECRET or DEV_JWT_SECRET
+        print("WARNING: Using insecure JWT secret (FLASK_ENV=development). "
+              "Never use this configuration in production.")
+    else:
+        _fail_fast(
+            f"JWT_SECRET must be set to a random value of at least {MIN_SECRET_LENGTH} "
+            "characters in production (e.g. `openssl rand -hex 32`). "
+            "Set FLASK_ENV=development to run with insecure dev defaults."
+        )
 
 # ---------------------------------------------------------------------------
 # App setup
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
-CORS(app)
 
-DATABASE         = os.environ.get("DATABASE",         "attendance.db")
-JWT_SECRET       = os.environ.get("JWT_SECRET",       "dev-secret")
-JWT_EXPIRY_HOURS = int(os.environ.get("JWT_EXPIRY_HOURS", "2"))
-DEFAULT_ADMIN_USER = os.environ.get("DEFAULT_ADMIN_USER", "admin")
-DEFAULT_ADMIN_PASS = os.environ.get("DEFAULT_ADMIN_PASS", "admin123")
-ENFORCE_LAN      = os.environ.get("ENFORCE_LAN",      "0") == "1"
+# Behind a reverse proxy, trust N hops of X-Forwarded-For so rate limiting
+# and ENFORCE_LAN see the real client IP. Leave at 0 when exposed directly.
+TRUST_PROXY_HOPS = int(os.environ.get("TRUST_PROXY_HOPS", "0"))
+if TRUST_PROXY_HOPS > 0:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUST_PROXY_HOPS)
 
-if JWT_SECRET == "dev-secret":
-    print("WARNING: Using insecure default JWT secret. Set JWT_SECRET env var before deployment.")
+if CORS_ORIGINS:
+    CORS(app, origins=CORS_ORIGINS)
+elif IS_DEVELOPMENT:
+    CORS(app)  # any origin — development only
+else:
+    # Production with no CORS_ORIGINS: no cross-origin access. Same-origin
+    # pages (the student form) and native apps are unaffected.
+    print("INFO: CORS_ORIGINS not set — cross-origin browser requests are disabled.")
+
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    storage_uri=RATELIMIT_STORAGE,
+    default_limits=[],
+)
+
+
+@app.errorhandler(429)
+def rate_limited(e):
+    return jsonify({
+        "error":   "rate_limited",
+        "message": "Too many requests. Please wait and try again.",
+    }), 429
+
+
+def get_json_body():
+    """
+    Parse a JSON object body. Returns (data, None) on success or
+    (None, error_response) when Content-Type is wrong or the body is invalid.
+    """
+    if not request.is_json:
+        return None, (jsonify({
+            "error":   "unsupported_media_type",
+            "message": "Content-Type must be application/json",
+        }), 415)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({
+            "error":   "invalid_json",
+            "message": "Request body must be a JSON object",
+        }), 400)
+    return data, None
 
 
 def is_local_ip(ip: str) -> bool:
@@ -163,7 +263,32 @@ def init_db():
         );
 
         CREATE INDEX IF NOT EXISTS idx_att_session ON attendance(session_id);
+
+        -- Revoked JWT IDs (logout / admin revocation). Rows can be purged
+        -- once expires_at has passed.
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti        TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL,
+            revoked_at TEXT NOT NULL
+        );
     """)
+    db.commit()
+
+    # Migration: auth hardening columns on instructors.
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(instructors)").fetchall()}
+    if "must_change_password" not in cols:
+        db.execute(
+            "ALTER TABLE instructors ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"
+        )
+    if "tokens_valid_after" not in cols:
+        # Tokens with iat earlier than this (unix seconds) are rejected.
+        db.execute(
+            "ALTER TABLE instructors ADD COLUMN tokens_valid_after INTEGER NOT NULL DEFAULT 0"
+        )
+    db.commit()
+
+    # Drop expired revocation entries — they can no longer be replayed.
+    db.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (now_ts(),))
     db.commit()
 
     # Migration: enforce one submission per fingerprint per session.
@@ -183,20 +308,62 @@ def init_db():
         )
         db.commit()
 
-    # Create default admin if no instructors exist
+    # Bootstrap an admin if no instructors exist
     count = db.execute("SELECT COUNT(*) FROM instructors").fetchone()[0]
     if count == 0:
-        hashed = bcrypt.hashpw(
-            DEFAULT_ADMIN_PASS.encode(), bcrypt.gensalt()
-        ).decode()
-        db.execute(
-            "INSERT INTO instructors (username, password, full_name, role, created_at) VALUES (?,?,?,?,?)",
-            (DEFAULT_ADMIN_USER, hashed, "Administrator", "admin",
-             datetime.now(timezone.utc).isoformat()),
-        )
-        db.commit()
-        print(f"\n  Default admin created: {DEFAULT_ADMIN_USER}")
-        print("  *** Change this password after first login! ***\n")
+        bootstrap_admin(db)
+
+
+def bootstrap_admin(db: sqlite3.Connection):
+    """
+    Create the first admin account. It is always flagged must_change_password,
+    so the bootstrap password only works for the first login.
+
+    development: DEFAULT_ADMIN_PASS or admin123.
+    production : DEFAULT_ADMIN_PASS if strong enough, otherwise a random
+                 one-time password written to ADMIN_BOOTSTRAP_FILE (0600).
+    """
+    password = DEFAULT_ADMIN_PASS
+    written_to = None
+
+    if IS_DEVELOPMENT:
+        password = password or DEV_ADMIN_PASS
+    elif password:
+        if password == DEV_ADMIN_PASS or len(password) < MIN_PASSWORD_LENGTH:
+            _fail_fast(
+                f"DEFAULT_ADMIN_PASS is too weak for production "
+                f"(min {MIN_PASSWORD_LENGTH} chars, not '{DEV_ADMIN_PASS}')."
+            )
+    else:
+        password = secrets.token_urlsafe(16)
+        try:
+            fd = os.open(ADMIN_BOOTSTRAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(f"username: {DEFAULT_ADMIN_USER}\npassword: {password}\n")
+            written_to = ADMIN_BOOTSTRAP_FILE
+        except OSError as exc:
+            _fail_fast(f"Could not write admin bootstrap file {ADMIN_BOOTSTRAP_FILE}: {exc}")
+
+    hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    db.execute(
+        "INSERT INTO instructors (username, password, full_name, role, created_at, must_change_password) "
+        "VALUES (?,?,?,?,?,1)",
+        (DEFAULT_ADMIN_USER, hashed, "Administrator", "admin",
+         datetime.now(timezone.utc).isoformat()),
+    )
+    db.commit()
+
+    print(f"\n  Bootstrap admin created: {DEFAULT_ADMIN_USER}")
+    if written_to:
+        print(f"  One-time password written to: {written_to}")
+        print("  Delete that file after your first login.")
+    elif IS_DEVELOPMENT and not DEFAULT_ADMIN_PASS:
+        print(f"  Password: {DEV_ADMIN_PASS}  (development only)")
+    print("  *** A password change is required on first login. ***\n")
+
+
+def now_ts() -> int:
+    return int(datetime.now(timezone.utc).timestamp())
 
 
 def row_to_dict(row):
@@ -213,13 +380,23 @@ def session_or_404(session_id):
 # JWT Auth
 # ---------------------------------------------------------------------------
 
+JWT_LEEWAY_SECONDS = 30
+
+# Endpoints still reachable while an account must change its password.
+PASSWORD_CHANGE_ALLOWED_ENDPOINTS = {"me", "change_password", "logout"}
+
+
 def make_token(instructor_id: int, username: str, role: str) -> str:
+    now = datetime.now(timezone.utc)
     payload = {
         "sub":      str(instructor_id),
         "username": username,
         "role":     role,
-        "exp":      datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRY_HOURS),
-        "iat":      int(datetime.now(timezone.utc).timestamp()),
+        "iss":      JWT_ISSUER,
+        "aud":      JWT_AUDIENCE,
+        "jti":      uuid.uuid4().hex,
+        "iat":      int(now.timestamp()),
+        "exp":      now + timedelta(hours=JWT_EXPIRY_HOURS),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
@@ -229,8 +406,30 @@ def decode_token(token: str) -> dict:
         token,
         JWT_SECRET,
         algorithms=["HS256"],
-        options={"verify_iat": False},
+        audience=JWT_AUDIENCE,
+        issuer=JWT_ISSUER,
+        leeway=JWT_LEEWAY_SECONDS,
+        options={"require": ["exp", "iat", "sub", "jti", "iss", "aud"]},
     )
+
+
+def revoke_jti(jti: str, exp: int):
+    db = get_db()
+    db.execute(
+        "INSERT OR IGNORE INTO revoked_tokens (jti, expires_at, revoked_at) VALUES (?,?,?)",
+        (jti, int(exp), datetime.now(timezone.utc).isoformat()),
+    )
+    db.commit()
+
+
+def revoke_all_tokens_for(instructor_id: int):
+    """Invalidate every token issued to this account up to now."""
+    db = get_db()
+    db.execute(
+        "UPDATE instructors SET tokens_valid_after=? WHERE id=?",
+        (now_ts(), instructor_id),
+    )
+    db.commit()
 
 
 def get_token_from_request() -> str | None:
@@ -240,19 +439,54 @@ def get_token_from_request() -> str | None:
     return None
 
 
+def _authenticate(admin_only: bool):
+    """Validates the bearer token. Returns an error response or None."""
+    token = get_token_from_request()
+    if not token:
+        return jsonify({"error": "Missing token"}), 401
+    try:
+        payload = decode_token(token)
+    except jwt.ExpiredSignatureError:
+        return jsonify({"error": "Token expired"}), 401
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "Invalid token"}), 401
+
+    db = get_db()
+    if db.execute(
+        "SELECT 1 FROM revoked_tokens WHERE jti=?", (payload["jti"],)
+    ).fetchone():
+        return jsonify({"error": "Token revoked"}), 401
+
+    row = db.execute(
+        "SELECT id, username, role, must_change_password, tokens_valid_after "
+        "FROM instructors WHERE id=?", (payload["sub"],)
+    ).fetchone()
+    if row is None:
+        return jsonify({"error": "Account no longer exists"}), 401
+    if int(payload["iat"]) < row["tokens_valid_after"]:
+        return jsonify({"error": "Token revoked"}), 401
+
+    # Trust the DB for role so role changes / demotions apply immediately.
+    payload["role"] = row["role"]
+    payload["must_change_password"] = bool(row["must_change_password"])
+    g.instructor = payload
+
+    if row["must_change_password"] and request.endpoint not in PASSWORD_CHANGE_ALLOWED_ENDPOINTS:
+        return jsonify({
+            "error":   "password_change_required",
+            "message": "You must change your password before continuing.",
+        }), 403
+    if admin_only and row["role"] != "admin":
+        return jsonify({"error": "Admin access required"}), 403
+    return None
+
+
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        token = get_token_from_request()
-        if not token:
-            return jsonify({"error": "Missing token"}), 401
-        try:
-            payload = decode_token(token)
-            g.instructor = payload
-        except jwt.ExpiredSignatureError:
-            return jsonify({"error": "Token expired"}), 401
-        except jwt.InvalidTokenError:
-            return jsonify({"error": "Invalid token"}), 401
+        err = _authenticate(admin_only=False)
+        if err:
+            return err
         return f(*args, **kwargs)
     return decorated
 
@@ -261,18 +495,9 @@ def require_admin(f):
     """Admin-only routes."""
     @wraps(f)
     def decorated(*args, **kwargs):
-        token = get_token_from_request()
-        if not token:
-            return jsonify({"error": "Missing token"}), 401
-        try:
-            payload = decode_token(token)
-            g.instructor = payload
-        except jwt.ExpiredSignatureError:
-            return jsonify({"error": "Token expired"}), 401
-        except jwt.InvalidTokenError:
-            return jsonify({"error": "Invalid token"}), 401
-        if payload.get("role") != "admin":
-            return jsonify({"error": "Admin access required"}), 403
+        err = _authenticate(admin_only=True)
+        if err:
+            return err
         return f(*args, **kwargs)
     return decorated
 
@@ -282,15 +507,18 @@ def require_admin(f):
 # ---------------------------------------------------------------------------
 
 @app.route("/auth/login", methods=["POST"])
+@limiter.limit(LOGIN_RATE_LIMIT)
 def login():
     """
     POST /auth/login
     Body: { username, password }
-    Returns: { token, username, role, full_name }
+    Returns: { token, username, role, full_name, must_change_password }
     """
-    data     = request.get_json(force=True, silent=True) or {}
-    username = data.get("username", "").strip().lower()
-    password = data.get("password", "")
+    data, err = get_json_body()
+    if err:
+        return err
+    username = str(data.get("username") or "").strip().lower()
+    password = str(data.get("password") or "")
 
     if not username or not password:
         return jsonify({"error": "Username and password required"}), 400
@@ -309,6 +537,7 @@ def login():
         "full_name":        row["full_name"],
         "role":             row["role"],
         "expires_in_hours": JWT_EXPIRY_HOURS,
+        "must_change_password": bool(row["must_change_password"]),
     })
 
 
@@ -319,21 +548,34 @@ def me():
     return jsonify(g.instructor)
 
 
+@app.route("/auth/logout", methods=["POST"])
+@require_auth
+def logout():
+    """Revokes the token used for this request."""
+    revoke_jti(g.instructor["jti"], g.instructor["exp"])
+    return jsonify({"message": "Logged out"})
+
+
 @app.route("/auth/change-password", methods=["POST"])
 @require_auth
 def change_password():
     """
     POST /auth/change-password
     Body: { current_password, new_password }
+    Revokes all existing tokens for the account and returns a fresh one.
     """
-    data     = request.get_json(force=True, silent=True) or {}
-    current  = data.get("current_password", "")
-    new_pass = data.get("new_password", "")
+    data, err = get_json_body()
+    if err:
+        return err
+    current  = str(data.get("current_password") or "")
+    new_pass = str(data.get("new_password") or "")
 
     if not current or not new_pass:
         return jsonify({"error": "Both current and new password required"}), 400
-    if len(new_pass) < 6:
-        return jsonify({"error": "New password must be at least 6 characters"}), 400
+    if len(new_pass) < MIN_PASSWORD_LENGTH:
+        return jsonify({"error": f"New password must be at least {MIN_PASSWORD_LENGTH} characters"}), 400
+    if new_pass == current:
+        return jsonify({"error": "New password must differ from the current one"}), 400
 
     row = get_db().execute(
         "SELECT * FROM instructors WHERE id=?", (g.instructor["sub"],)
@@ -344,11 +586,19 @@ def change_password():
 
     hashed = bcrypt.hashpw(new_pass.encode(), bcrypt.gensalt()).decode()
     get_db().execute(
-        "UPDATE instructors SET password=? WHERE id=?",
-        (hashed, g.instructor["sub"])
+        "UPDATE instructors SET password=?, must_change_password=0 WHERE id=?",
+        (hashed, row["id"])
     )
     get_db().commit()
-    return jsonify({"message": "Password changed successfully"})
+
+    # Invalidate every older session, including the one making this request.
+    revoke_all_tokens_for(row["id"])
+    revoke_jti(g.instructor["jti"], g.instructor["exp"])
+
+    return jsonify({
+        "message": "Password changed successfully",
+        "token":   make_token(row["id"], row["username"], row["role"]),
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -372,16 +622,18 @@ def create_account():
     Body: { username, password, full_name, role }
     role: 'admin' or 'ta'
     """
-    data      = request.get_json(force=True, silent=True) or {}
-    username  = data.get("username", "").strip().lower()
-    password  = data.get("password", "")
-    full_name = data.get("full_name", "").strip()
+    data, err = get_json_body()
+    if err:
+        return err
+    username  = str(data.get("username") or "").strip().lower()
+    password  = str(data.get("password") or "")
+    full_name = str(data.get("full_name") or "").strip()
     role      = data.get("role", "ta")
 
     if not username or not password:
         return jsonify({"error": "Username and password required"}), 400
-    if len(password) < 6:
-        return jsonify({"error": "Password must be at least 6 characters"}), 400
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return jsonify({"error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"}), 400
     if role not in ("admin", "ta"):
         return jsonify({"error": "Role must be 'admin' or 'ta'"}), 400
 
@@ -420,11 +672,19 @@ def delete_account(account_id):
 @app.route("/accounts/<int:account_id>/reset-password", methods=["POST"])
 @require_admin
 def reset_password(account_id):
-    """Admin resets another user's password."""
-    data     = request.get_json(force=True, silent=True) or {}
-    new_pass = data.get("new_password", "")
-    if len(new_pass) < 6:
-        return jsonify({"error": "Password must be at least 6 characters"}), 400
+    """
+    Admin resets another user's password. The user's existing tokens are
+    revoked and they must choose a new password on next login.
+    """
+    if account_id == int(g.instructor["sub"]):
+        return jsonify({"error": "Use /auth/change-password for your own account"}), 400
+
+    data, err = get_json_body()
+    if err:
+        return err
+    new_pass = str(data.get("new_password") or "")
+    if len(new_pass) < MIN_PASSWORD_LENGTH:
+        return jsonify({"error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"}), 400
 
     row = get_db().execute(
         "SELECT id FROM instructors WHERE id=?", (account_id,)
@@ -434,10 +694,25 @@ def reset_password(account_id):
 
     hashed = bcrypt.hashpw(new_pass.encode(), bcrypt.gensalt()).decode()
     get_db().execute(
-        "UPDATE instructors SET password=? WHERE id=?", (hashed, account_id)
+        "UPDATE instructors SET password=?, must_change_password=1 WHERE id=?",
+        (hashed, account_id)
     )
     get_db().commit()
+    revoke_all_tokens_for(account_id)
     return jsonify({"message": "Password reset successfully"})
+
+
+@app.route("/accounts/<int:account_id>/revoke-tokens", methods=["POST"])
+@require_admin
+def revoke_account_tokens(account_id):
+    """Admin invalidates every active token for an account (forces re-login)."""
+    row = get_db().execute(
+        "SELECT id FROM instructors WHERE id=?", (account_id,)
+    ).fetchone()
+    if not row:
+        return jsonify({"error": "Account not found"}), 404
+    revoke_all_tokens_for(account_id)
+    return jsonify({"message": "All tokens for this account have been revoked"})
 
 
 # ---------------------------------------------------------------------------
@@ -447,8 +722,10 @@ def reset_password(account_id):
 @app.route("/session/new", methods=["POST"])
 @require_auth
 def create_session():
-    data        = request.get_json(force=True, silent=True) or {}
-    course_name = data.get("course_name", "").strip()
+    data, err = get_json_body()
+    if err:
+        return err
+    course_name = str(data.get("course_name") or "").strip()
     if not course_name:
         return jsonify({"error": "course_name is required"}), 400
 
@@ -535,6 +812,7 @@ def student_form(session_id):
 
 
 @app.route("/session/<session_id>/submit", methods=["POST"])
+@limiter.limit(SUBMIT_RATE_LIMIT)
 def submit_attendance(session_id):
     s = session_or_404(session_id)
     if s is None:
@@ -547,19 +825,21 @@ def submit_attendance(session_id):
         if not is_local_ip(ip):
             return jsonify({"error": "Not in local network"}), 403
 
-    data    = request.get_json(force=True, silent=True) or {}
+    data, err = get_json_body()
+    if err:
+        return err
     missing = [f for f in ["name", "roll_no", "latitude", "longitude", "fingerprint"]
                if data.get(f) is None]
     if missing:
         return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
 
-    name    = data["name"].strip()
-    roll_no = data["roll_no"].strip()
+    name    = str(data["name"]).strip()
+    roll_no = str(data["roll_no"]).strip()
     if len(name) > 100 or len(roll_no) > 50:
         return jsonify({"error": "Invalid input length"}), 400
 
-    comments    = (data.get("comments") or "").strip()[:500]
-    fingerprint = data["fingerprint"].strip()[:128]
+    comments    = str(data.get("comments") or "").strip()[:500]
+    fingerprint = str(data["fingerprint"]).strip()[:128]
 
     try:
         lat = float(data["latitude"])

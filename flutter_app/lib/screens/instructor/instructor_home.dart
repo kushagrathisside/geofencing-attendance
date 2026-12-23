@@ -23,6 +23,9 @@ class _InstructorHomeState extends State<InstructorHome> {
   @override
   void initState() {
     super.initState();
+    if (AuthService.instance.mustChangePassword) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _showChangePassword(required: true));
+    }
     _load();
   }
 
@@ -33,6 +36,8 @@ class _InstructorHomeState extends State<InstructorHome> {
     } on ApiException catch (e) {
       if (e.statusCode == 401) {
         _forceLogout();
+      } else if (e.statusCode == 403 && AuthService.instance.mustChangePassword) {
+        _error = 'Please change your password to continue.';
       } else {
         _error = e.message;
       }
@@ -68,11 +73,14 @@ class _InstructorHomeState extends State<InstructorHome> {
     );
   }
 
-  void _showChangePassword() {
+  void _showChangePassword({bool required = false}) {
     showDialog(
       context: context,
+      barrierDismissible: !required,
       builder: (_) => _ChangePasswordDialog(
+        required: required,
         onSuccess: () {
+          if (required) _load();
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -192,7 +200,9 @@ class _InstructorHomeState extends State<InstructorHome> {
 
 class _ChangePasswordDialog extends StatefulWidget {
   final VoidCallback onSuccess;
-  const _ChangePasswordDialog({required this.onSuccess});
+  /// When true (first login / admin reset) the dialog can't be cancelled.
+  final bool required;
+  const _ChangePasswordDialog({required this.onSuccess, this.required = false});
 
   @override
   State<_ChangePasswordDialog> createState() => _ChangePasswordDialogState();
@@ -216,6 +226,11 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
       backgroundColor: const Color(0xFF18181c),
       title: const Text('Change Password'),
       content: Column(mainAxisSize: MainAxisSize.min, children: [
+        if (widget.required) ...[
+          const Text('You must set a new password before continuing.',
+              style: TextStyle(fontSize: 12)),
+          const SizedBox(height: 8),
+        ],
         if (_err != null) ...[
           Text(_err!,
               style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
@@ -226,9 +241,10 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
         _passField('New Password', _newCtrl),
       ]),
       actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel')),
+        if (!widget.required)
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
         FilledButton(
           onPressed: () async {
             final navigator = Navigator.of(context);

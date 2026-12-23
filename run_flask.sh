@@ -17,6 +17,9 @@ fi
 source "$FLASK_DIR/venv/bin/activate"
 
 # Default env vars (override by setting them before running this script)
+# FLASK_ENV defaults to development here (local dev script). Production
+# deployments must set FLASK_ENV=production and a strong JWT_SECRET.
+export FLASK_ENV="${FLASK_ENV:-development}"
 export ADMIN_KEY="${ADMIN_KEY:-supersecret}"
 export APP_BASE_URL="${APP_BASE_URL:-http://localhost:8080}"
 export DEBUG="${DEBUG:-true}"
@@ -25,6 +28,7 @@ export PORT="${PORT:-8080}"
 echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo -e "${GREEN}  Flask API starting...${NC}"
 echo -e "  URL      : http://0.0.0.0:$PORT"
+echo -e "  Mode     : $FLASK_ENV"
 echo -e "  Admin key: $ADMIN_KEY"
 echo -e "  DB       : $FLASK_DIR/attendance.db"
 echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"

@@ -62,7 +62,7 @@ cp "$FLASK_DIR/requirements.txt" "$DEB_ROOT/usr/lib/$PKG_NAME/flask/"
 # Create a fresh venv inside the package
 python3 -m venv "$DEB_ROOT/usr/lib/$PKG_NAME/flask/venv"
 "$DEB_ROOT/usr/lib/$PKG_NAME/flask/venv/bin/pip" install \
-    flask flask-cors geopy bcrypt PyJWT pyopenssl -q
+    -r "$FLASK_DIR/requirements.txt" -q
 ok "Flask venv created inside package."
 
 # ---- 5. Launcher script ----
@@ -84,6 +84,9 @@ if [ ! -f "$CONFIG_DIR/jwt_secret" ]; then
     python3 -c "import secrets; print(secrets.token_hex(32))" > "$CONFIG_DIR/jwt_secret"
 fi
 export JWT_SECRET="$(cat "$CONFIG_DIR/jwt_secret")"
+export FLASK_ENV=production
+# First run writes a one-time admin password here (see README).
+export ADMIN_BOOTSTRAP_FILE="$CONFIG_DIR/admin-password"
 
 # Kill any existing instance
 fuser -k 8080/tcp 2>/dev/null || true

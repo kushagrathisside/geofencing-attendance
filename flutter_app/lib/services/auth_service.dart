@@ -12,6 +12,7 @@ class AuthService {
 
   String? _token;
   Map<String, dynamic>? _payload;
+  bool _mustChangePassword = false;
   String _serverUrl = kDefaultBaseUrl;
 
   // ---- public getters ----
@@ -22,6 +23,8 @@ class AuthService {
   String  get role       => _payload?['role']     ?? '';
   bool    get isAdmin    => role == 'admin';
   String  get serverUrl  => _serverUrl;
+  /// True when the server requires a password change before other actions.
+  bool    get mustChangePassword => _mustChangePassword;
 
   // ---- shared HTTP client (standard, no SSL bypass) ----
 
@@ -37,6 +40,13 @@ class AuthService {
     if (_token != null) {
       _payload = _decodePayload(_token!);
     }
+    _mustChangePassword =
+        await _storage.read(key: 'must_change_password') == 'true';
+  }
+
+  Future<void> _setMustChangePassword(bool value) async {
+    _mustChangePassword = value;
+    await _storage.write(key: 'must_change_password', value: value.toString());
   }
 
   Future<void> setServerUrl(String url) async {
@@ -63,6 +73,7 @@ class AuthService {
         _token = body['token'] as String;
         await _storage.write(key: 'auth_token', value: _token);
         _payload = _decodePayload(_token!);
+        await _setMustChangePassword(body['must_change_password'] == true);
         return null; // success
       }
       return body['error'] as String? ?? 'Login failed';
@@ -72,9 +83,21 @@ class AuthService {
   }
 
   Future<void> logout() async {
+    final token = _token;
     _token   = null;
     _payload = null;
+    _mustChangePassword = false;
     await _storage.delete(key: 'auth_token');
+    await _storage.delete(key: 'must_change_password');
+    // Best-effort server-side revocation of the token.
+    if (token != null) {
+      try {
+        await _client.post(
+          _uri('/auth/logout'),
+          headers: {'Authorization': 'Bearer $token'},
+        ).timeout(kTimeout);
+      } catch (_) {}
+    }
   }
 
   /// Change current user's password.
@@ -89,7 +112,17 @@ class AuthService {
         body: jsonEncode({'current_password': current, 'new_password': newPass}),
       ).timeout(kTimeout);
       final body = jsonDecode(res.body) as Map<String, dynamic>;
-      if (res.statusCode == 200) return null;
+      if (res.statusCode == 200) {
+        // Server revokes the old token and issues a new one.
+        final newToken = body['token'] as String?;
+        if (newToken != null) {
+          _token = newToken;
+          await _storage.write(key: 'auth_token', value: _token);
+          _payload = _decodePayload(_token!);
+        }
+        await _setMustChangePassword(false);
+        return null;
+      }
       return body['error'] as String? ?? 'Failed';
     } catch (e) {
       return e.toString();
